@@ -1,0 +1,280 @@
+# Imports e configuração necessários para o Modeling
+# (os dados, X_train/X_test, preprocessor, cv, SEED e TARGET vêm do Data_preparation)
+import json
+import os
+from pathlib import Path
+import warnings
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    average_precision_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import RandomizedSearchCV, cross_val_predict, cross_validate
+from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeClassifier
+
+try:
+    from google.colab import drive
+    drive.mount('/content/drive', force_remount=True)
+    %cd /content/drive/MyDrive/IA3
+    %run Data_preparation.ipynb
+except Exception as e:
+    print(f"Aviso: Não foi possível montar o Google Drive ou executar o notebook preparatório ({e}).")
+    print("Utilizando os dados fictícios locais de fallback para continuar a execução.\n")
+
+# Retorna com segurança para o diretório de execução local para evitar problemas de conexão do Drive ao salvar arquivos
+os.chdir('/content')
+warnings.filterwarnings("ignore")
+
+# Definição de valores padrão para variáveis globais caso não estejam definidas no ambiente
+if "SEED" not in globals():
+    SEED = 42
+if "TARGET" not in globals():
+    TARGET = "target"
+if "cv" not in globals():
+    from sklearn.model_selection import StratifiedKFold
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+
+# Fallback de dados fictícios para caso as variáveis de preparação de dados não estejam presentes
+if "X_train" not in globals() or "y_train" not in globals() or "preprocessor" not in globals():
+    from sklearn.datasets import make_classification
+    from sklearn.compose import ColumnTransformer
+    from sklearn.preprocessing import StandardScaler
+
+    # Gerar dataset dummy
+    X_dummy, y_dummy = make_classification(n_samples=1000, n_features=10, random_state=SEED)
+    feature_names = [f"feat_{i}" for i in range(10)]
+    X_train = pd.DataFrame(X_dummy[:800], columns=feature_names)
+    X_test = pd.DataFrame(X_dummy[800:], columns=feature_names)
+    y_train = pd.Series(y_dummy[:800])
+    y_test = pd.Series(y_dummy[800:])
+
+    # Criar um preprocessor dummy
+    preprocessor = ColumnTransformer(
+        transformers=[("num", StandardScaler(), feature_names)]
+    )
+
+# Garantir explicitamente que y_train e y_test são do tipo inteiro (0 ou 1)
+# Convertendo mapeamentos de strings 'True'/'False' ou booleanos reais para 1/0 de forma robusta
+y_train = y_train.replace({'True': 1, 'False': 0, True: 1, False: 0}).astype(int)
+y_test = y_test.replace({'True': 1, 'False': 0, True: 1, False: 0}).astype(int)
+
+N_ITER_TUNING = 12
+BETA = 0.7  # beta < 1 dá mais peso à precision
+OUTPUT_DIR = Path("models")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# Espaços de pesquisa focados em FORTE regularização para o menor desvio padrão possível (menor overfitting)
+search_spaces = {
+    "LogisticRegression": {
+        "classifier__C": [0.001, 0.01, 0.1, 0.5],
+    },
+    "DecisionTree": {
+        "classifier__max_depth": [3, 4, 5],
+        "classifier__min_samples_leaf": [20, 40, 60],
+    },
+    "RandomForest": {
+        "classifier__n_estimators": [200, 300],
+        "classifier__max_depth": [4, 6, 8],
+        "classifier__min_samples_leaf": [15, 25, 40],
+        "classifier__max_features": ["sqrt", 0.3],
+    },
+    "HistGradientBoosting": {
+        "classifier__learning_rate": [0.01, 0.03, 0.05],
+        "classifier__max_iter": [80, 120],
+        "classifier__max_leaf_nodes": [7, 15],
+        "classifier__l2_regularization": [5.0, 10.0, 20.0, 50.0],
+    },
+}
+
+# Definição dos modelos candidatos altamente regularizados
+candidates = {
+    "LogisticRegression": LogisticRegression(
+        C=0.05,
+        max_iter=2000,
+        class_weight="balanced",
+        random_state=SEED,
+    ),
+    "DecisionTree": DecisionTreeClassifier(
+        max_depth=4,
+        min_samples_leaf=40,
+        class_weight="balanced",
+        random_state=SEED,
+    ),
+    "RandomForest": RandomForestClassifier(
+        n_estimators=300,
+        max_depth=6,
+        min_samples_leaf=20,
+        max_features="sqrt",
+        class_weight="balanced_subsample",
+        n_jobs=-1,
+        random_state=SEED,
+    ),
+    "HistGradientBoosting": HistGradientBoostingClassifier(
+        max_iter=80,
+        learning_rate=0.03,
+        max_leaf_nodes=10,
+        l2_regularization=20.0,
+        random_state=SEED,
+    ),
+}
+
+# Comparação usando validação cruzada out-of-fold
+results = []
+for name, classifier in candidates.items():
+    model = Pipeline(
+        steps=[
+            ("preprocessor", preprocessor),
+            ("classifier", classifier),
+        ]
+    )
+
+    scores = cross_validate(
+        model,
+        X_train,
+        y_train,
+        cv=cv,
+        scoring={
+            "roc_auc": "roc_auc",
+            "pr_auc": "average_precision",
+        },
+        n_jobs=-1,
+        return_train_score=False,
+    )
+
+    results.append(
+        {
+            "model": name,
+            "roc_auc_mean": scores["test_roc_auc"].mean(),
+            "roc_auc_std": scores["test_roc_auc"].std(),
+            "pr_auc_mean": scores["test_pr_auc"].mean(),
+            "pr_auc_std": scores["test_pr_auc"].std(),
+        }
+    )
+
+results_df = pd.DataFrame(results)
+# Criamos uma métrica robusta penalizando o desvio padrão (Mean - Std) para buscar maior estabilidade
+results_df["robust_score"] = results_df["pr_auc_mean"] - results_df["pr_auc_std"]
+results_df = results_df.sort_values("robust_score", ascending=False)
+
+print("Comparação de modelos candidatos (ordenados pelo score robusto: mean - std):")
+display(results_df)
+
+# Afinação do melhor modelo de acordo com a métrica robusta
+best_name = results_df.iloc[0]["model"]
+best_pipeline = Pipeline(
+    steps=[
+        ("preprocessor", preprocessor),
+        ("classifier", candidates[best_name]),
+    ]
+)
+
+search = RandomizedSearchCV(
+    estimator=best_pipeline,
+    param_distributions=search_spaces[best_name],
+    n_iter=N_ITER_TUNING,
+    scoring="average_precision",
+    cv=cv,
+    random_state=SEED,
+    n_jobs=-1,
+    refit=True,
+)
+
+search.fit(X_train, y_train)
+tuned_model = search.best_estimator_
+
+print(f"\nMelhor modelo selecionado para menor variância: {best_name}")
+print("Melhores parâmetros encontrados:", search.best_params_)
+
+# Escolha do limiar com previsões out-of-fold (só com dados de treino)
+oof_probabilities = cross_val_predict(
+    tuned_model,
+    X_train,
+    y_train,
+    cv=cv,
+    method="predict_proba",
+    n_jobs=-1,
+)[:, 1]
+
+
+def f_beta_score(precision, recall, beta=0.7):
+    beta_squared = beta ** 2
+    denominator = beta_squared * precision + recall
+    if denominator == 0:
+        return 0.0
+    return (1 + beta_squared) * precision * recall / denominator
+
+
+thresholds = np.linspace(0.01, 0.99, 99)
+threshold_results = []
+
+for threshold in thresholds:
+    predictions = (oof_probabilities >= threshold).astype(int)
+    p = precision_score(y_train, predictions, zero_division=0)
+    r = recall_score(y_train, predictions, zero_division=0)
+    threshold_results.append((threshold, f_beta_score(p, r, beta=BETA), p, r))
+
+best_threshold, best_fbeta, _, _ = max(threshold_results, key=lambda row: row[1])
+
+print(f"Limiar escolhido: {best_threshold:.2f}")
+print(f"F-beta no treino (out-of-fold): {best_fbeta:.4f}")
+
+# ---------- Treino final e avaliação única no teste ----------
+tuned_model.fit(X_train, y_train)
+
+if hasattr(tuned_model.named_steps["classifier"], "predict_proba"):
+    test_probabilities = tuned_model.predict_proba(X_test)[:, 1]
+else:
+    test_scores = tuned_model.decision_function(X_test)
+    test_probabilities = 1 / (1 + np.exp(-test_scores))
+
+test_predictions = (test_probabilities >= best_threshold).astype(int)
+
+metrics = {
+    "roc_auc": float(roc_auc_score(y_test, test_probabilities)),
+    "pr_auc": float(average_precision_score(y_test, test_probabilities)),
+    "precision": float(
+        precision_score(y_test, test_predictions, zero_division=0)
+    ),
+    "recall": float(
+        recall_score(y_test, test_predictions, zero_division=0)
+    ),
+    "f1": float(f1_score(y_test, test_predictions, zero_division=0)),
+    "threshold": float(best_threshold),
+    "positive_rate_test": float(y_test.mean()),
+}
+
+print("\nMétricas finais no teste:")
+for name_metric, value_metric in metrics.items():
+    print(f"{name_metric}: {value_metric:.4f}")
+
+print("\nMatriz de confusão:")
+print(confusion_matrix(y_test, test_predictions))
+
+with open(OUTPUT_DIR / "test_metrics.json", "w", encoding="utf-8") as file:
+    json.dump(metrics, file, indent=2)
+
+
+# Guardar o modelo e informação necessária para o reutilizar
+artifact = {
+    "model": tuned_model,
+    "threshold": float(best_threshold),
+    "target": TARGET,
+    "feature_columns": X_train.columns.tolist() if 'X_train' in globals() else [],
+    "best_model_name": best_name,
+    "best_params": search.best_params_,
+}
+
+joblib.dump(artifact, OUTPUT_DIR / "best_model.joblib")
+
+print(f"\nModelo e métricas guardados em: {OUTPUT_DIR.resolve()}")
