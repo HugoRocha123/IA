@@ -1,1 +1,79 @@
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.model_selection import train_test_split, StratifiedKFold
 
+# Garante que as variáveis globais existam caso a célula inicial não tenha sido executada
+if 'X' not in globals() or 'y' not in globals():
+    SEED = 42
+    TEST_SIZE = 0.2
+    CV_FOLDS = 5
+    try:
+        df_raw = pd.read_csv('/content/sample_data/california_housing_train.csv')
+    except FileNotFoundError:
+        # Fallback caso execute em outro ambiente sem o arquivo padrão do Colab
+        from sklearn.datasets import fetch_california_housing
+        california = fetch_california_housing(as_frame=True)
+        df_raw = california.frame
+        df_raw['median_house_value'] = california.target
+
+    df_raw['is_expensive'] = (df_raw['median_house_value'] > 200000).astype(str)
+    X = df_raw.drop(columns=['median_house_value', 'is_expensive'])
+    y = df_raw['is_expensive']
+
+if 'SEED' not in globals(): SEED = 42
+if 'TEST_SIZE' not in globals(): TEST_SIZE = 0.2
+if 'CV_FOLDS' not in globals(): CV_FOLDS = 5
+
+# Identificação dos tipos de atributos
+categorical_columns = X.select_dtypes(
+    include=["object", "category", "bool"]
+).columns.tolist()
+
+numeric_columns = [
+    column for column in X.columns if column not in categorical_columns
+]
+
+# Pipelines de transformação para cada tipo de dado
+numeric_pipeline = Pipeline(
+    steps=[
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", StandardScaler()),
+    ]
+)
+
+categorical_pipeline = Pipeline(
+    steps=[
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("onehot", OneHotEncoder(handle_unknown="ignore")),
+    ]
+)
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        ("numeric", numeric_pipeline, numeric_columns),
+        ("categorical", categorical_pipeline, categorical_columns),
+    ],
+    remainder="drop",
+)
+
+# Divisão dos dados em treino e teste garantindo a estratificação do alvo
+X_train, X_test, y_train, y_test = train_test_split(
+    X,
+    y,
+    test_size=TEST_SIZE,
+    random_state=SEED,
+    stratify=y,
+)
+
+cv = StratifiedKFold(
+    n_splits=CV_FOLDS,
+    shuffle=True,
+    random_state=SEED,
+)
+
+print("Preparação finalizada!")
+print(f"Tamanho do treino: {X_train.shape[0]} amostras")
+print(f"Tamanho do teste: {X_test.shape[0]} amostras")
